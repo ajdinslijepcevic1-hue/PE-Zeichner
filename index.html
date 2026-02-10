@@ -1,0 +1,448 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>PlanAI - Tourenplaner & Kalender</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&display=swap');
+        body { background-color: #f8fafc; font-family: 'Plus Jakarta Sans', sans-serif; }
+        .calendar-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 2px; }
+        .custom-scrollbar::-webkit-scrollbar { width: 5px; }
+        .custom-scrollbar::-webkit-scrollbar-thumb { background: #e2e8f0; border-radius: 10px; }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-app-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-auth-compat.js"></script>
+
+    <script type="text/babel">
+        const { useState, useMemo, useEffect } = React;
+
+        const firebaseConfig = {
+            apiKey: "AIzaSyBm0bf5BE_2S_WadPGu_Du1PsukMD7HyqI",
+            authDomain: "termine-gza.firebaseapp.com",
+            projectId: "termine-gza",
+            storageBucket: "termine-gza.firebasestorage.app",
+            messagingSenderId: "30574428671",
+            appId: "1:30574428671:web:498a2c5aa1b417700927ca"
+        };
+
+        const app = !firebase.apps.length ? firebase.initializeApp(firebaseConfig) : firebase.app();
+        const db = firebase.firestore();
+        const auth = firebase.auth();
+        const appId = "termine-gza-app";
+
+        const Icon = ({ name, size = 20, className = "" }) => {
+            useEffect(() => { if (window.lucide) window.lucide.createIcons(); }, [name]);
+            return <i data-lucide={name} style={{ width: size, height: size }} className={className}></i>;
+        };
+
+        const addBusinessDays = (startDate, days) => {
+            let date = new Date(startDate);
+            let addedDays = 0;
+            while (addedDays < days) {
+                date.setDate(date.getDate() + 1);
+                if (date.getDay() !== 0 && date.getDay() !== 6) {
+                    addedDays++;
+                }
+            }
+            return date.toISOString().split('T')[0];
+        };
+
+        const calculateDaysRemaining = (targetDate) => {
+            if (!targetDate) return 0;
+            const diff = new Date(targetDate).setHours(0,0,0,0) - new Date().setHours(0,0,0,0);
+            return Math.ceil(diff / (1000 * 60 * 60 * 24));
+        };
+
+        const formatDate = (dateStr) => {
+            if (!dateStr) return "-";
+            const d = new Date(dateStr);
+            return d.toLocaleDateString('de-DE', { day: '2-digit', month: '2-digit', year: '2-digit' });
+        };
+
+        const App = () => {
+            const [activeTab, setActiveTab] = useState('dashboard');
+            const [user, setUser] = useState(null);
+            const [orders, setOrders] = useState([]);
+            const [drawers, setDrawers] = useState([]);
+            const [loading, setLoading] = useState(true);
+            const [isModalOpen, setIsModalOpen] = useState(false);
+            const [editingOrder, setEditingOrder] = useState(null);
+            const [currentMonth, setCurrentMonth] = useState(new Date());
+            const [selectedDate, setSelectedDate] = useState(null);
+            const [searchTerm, setSearchTerm] = useState('');
+
+            useEffect(() => {
+                auth.signInAnonymously().catch(console.error);
+                const unsubscribeAuth = auth.onAuthStateChanged(u => setUser(u));
+                return () => unsubscribeAuth();
+            }, []);
+
+            useEffect(() => {
+                if (!user) return;
+                const unsubOrders = db.collection('artifacts').doc(appId).collection('public').doc('data').collection('orders')
+                    .onSnapshot(s => { 
+                        setOrders(s.docs.map(d => ({ id: d.id, ...d.data() }))); 
+                        setLoading(false); 
+                    });
+                const unsubDrawers = db.collection('artifacts').doc(appId).collection('public').doc('data').collection('drawers')
+                    .onSnapshot(s => setDrawers(s.docs.map(d => ({ id: d.id, ...d.data() }))));
+                return () => { unsubOrders(); unsubDrawers(); };
+            }, [user]);
+
+            // Filter für aktive Aufträge auf dem Dashboard
+            const dashboardOrders = useMemo(() => {
+                return orders.filter(o => !o.completed).map(o => {
+                    const targetDate = o.gzaReceived ? o.deliveryDate : o.gzaDeadline;
+                    const daysLeft = calculateDaysRemaining(targetDate);
+                    return { ...o, daysLeft, isUrgent: daysLeft < 5 };
+                }).sort((a, b) => a.daysLeft - b.daysLeft);
+            }, [orders]);
+
+            // Filter für archivierte Aufträge
+            const archivedOrders = useMemo(() => {
+                return orders.filter(o => o.completed && (o.project.toLowerCase().includes(searchTerm.toLowerCase())));
+            }, [orders, searchTerm]);
+
+            const handleToggleGza = async (id, currentStatus) => {
+                await db.collection('artifacts').doc(appId).collection('public').doc('data').collection('orders').doc(id).update({ 
+                    gzaReceived: !currentStatus 
+                });
+            };
+
+            const handleUpdateOrder = async (e) => {
+                e.preventDefault();
+                const formData = new FormData(e.target);
+                const data = Object.fromEntries(formData.entries());
+                
+                await db.collection('artifacts').doc(appId).collection('public').doc('data').collection('orders').doc(editingOrder.id).update({
+                    ...data,
+                    elements: parseInt(data.elements)
+                });
+                setEditingOrder(null);
+            };
+
+            const calendarDays = useMemo(() => {
+                const start = new Date(currentMonth.getFullYear(), currentMonth.getMonth(), 1);
+                const end = new Date(currentMonth.getFullYear(), currentMonth.getMonth() + 1, 0);
+                const days = [];
+                const firstDayIndex = start.getDay() === 0 ? 6 : start.getDay() - 1;
+                for (let i = 0; i < firstDayIndex; i++) days.push(null);
+                for (let d = 1; d <= end.getDate(); d++) {
+                    const date = new Date(currentMonth.getFullYear(), currentMonth.getMonth(), d);
+                    const dateStr = date.toISOString().split('T')[0];
+                    const gzaOrders = orders.filter(o => !o.completed && o.gzaDeadline === dateStr);
+                    const delOrders = orders.filter(o => !o.completed && o.deliveryDate === dateStr);
+                    days.push({ day: d, date: dateStr, gza: gzaOrders, delivery: delOrders });
+                }
+                return days;
+            }, [currentMonth, orders]);
+
+            if (loading) return <div className="h-screen flex items-center justify-center bg-white"><div className="w-8 h-8 border-4 border-blue-600 border-t-transparent rounded-full animate-spin"></div></div>;
+
+            return (
+                <div className="flex h-screen bg-[#fcfdfe]">
+                    <aside className="w-64 bg-white border-r border-slate-100 flex flex-col p-6 shrink-0">
+                        <div className="flex items-center gap-3 mb-12 px-2">
+                            <div className="w-10 h-10 bg-blue-600 rounded-xl flex items-center justify-center text-white shadow-lg shadow-blue-200">
+                                <Icon name="layout-grid" size={24} />
+                            </div>
+                            <span className="text-xl font-bold text-slate-800">PlanAI</span>
+                        </div>
+                        <nav className="space-y-2 flex-1">
+                            <NavItem active={activeTab === 'dashboard'} icon="home" label="Dashboard" onClick={() => setActiveTab('dashboard')} />
+                            <NavItem active={activeTab === 'archive'} icon="archive" label="Archiv" onClick={() => setActiveTab('archive')} />
+                            <NavItem active={activeTab === 'drawers'} icon="users" label="Zeichner" onClick={() => setActiveTab('drawers')} />
+                        </nav>
+                    </aside>
+
+                    <main className="flex-1 overflow-y-auto custom-scrollbar p-8">
+                        <div className="max-w-[1600px] mx-auto">
+                            <header className="flex justify-between items-center mb-8">
+                                <div>
+                                    <h1 className="text-3xl font-extrabold text-slate-900">
+                                        {activeTab === 'dashboard' ? 'Dashboard' : activeTab === 'archive' ? 'Archiv' : 'Zeichner'}
+                                    </h1>
+                                    <p className="text-slate-400 text-sm font-medium mt-1">
+                                        {activeTab === 'dashboard' ? 'Strikte Priorisierung nach Termindruck.' : 'Verwalten Sie abgeschlossene Projekte.'}
+                                    </p>
+                                </div>
+                                <button onClick={() => setIsModalOpen(true)} className="bg-blue-600 hover:bg-blue-700 text-white px-6 py-3 rounded-2xl flex items-center gap-2 font-bold shadow-xl shadow-blue-100 transition-all active:scale-95">
+                                    <Icon name="plus" size={20} /> Neuer Auftrag
+                                </button>
+                            </header>
+
+                            {activeTab === 'dashboard' && (
+                                <div className="grid grid-cols-12 gap-6">
+                                    <div className="col-span-8 space-y-6">
+                                        <div className="bg-white rounded-[2rem] border border-slate-100 shadow-sm p-8">
+                                            <div className="flex justify-between items-center mb-6">
+                                                <h3 className="font-bold text-lg flex items-center gap-2"><Icon name="trending-up" className="text-blue-600"/> Prioritätsliste</h3>
+                                                <div className="flex gap-4 text-[10px] font-bold uppercase tracking-widest text-slate-400">
+                                                    <span className="flex items-center gap-1.5"><span className="w-2 h-2 rounded-full bg-blue-500"></span> Ziel: GZA</span>
+                                                    <span className="flex items-center gap-1.5"><span className="w-2 h-2 rounded-full bg-emerald-500"></span> Ziel: Lieferung</span>
+                                                </div>
+                                            </div>
+
+                                            <table className="w-full">
+                                                <thead className="text-[10px] font-black uppercase text-slate-400 border-b border-slate-50">
+                                                    <tr>
+                                                        <th className="pb-4 text-left">Projekt & Frist</th>
+                                                        <th className="pb-4 text-center">GZA OK</th>
+                                                        <th className="pb-4 text-center">Status / Restzeit</th>
+                                                        <th className="pb-4 text-center">Zeichner</th>
+                                                        <th className="pb-4 text-right">Aktionen</th>
+                                                    </tr>
+                                                </thead>
+                                                <tbody className="divide-y divide-slate-50">
+                                                    {dashboardOrders.map(order => (
+                                                        <tr key={order.id} className={`group transition-colors ${order.isUrgent ? 'bg-red-50/30' : 'hover:bg-slate-50/50'}`}>
+                                                            <td className="py-4">
+                                                                <div className="font-bold text-slate-800 text-sm">{order.project}</div>
+                                                                <div className="flex gap-3 mt-1 text-[10px] font-medium text-slate-400">
+                                                                    <span className={order.gzaReceived ? 'line-through opacity-40' : 'font-bold'}>GZA: {formatDate(order.gzaDeadline)}</span>
+                                                                    <span className={order.gzaReceived ? 'text-emerald-500 font-bold' : 'text-red-400'}>Lief: {formatDate(order.deliveryDate)}</span>
+                                                                </div>
+                                                            </td>
+                                                            <td className="py-4 text-center">
+                                                                <button 
+                                                                    onClick={() => handleToggleGza(order.id, order.gzaReceived)}
+                                                                    className={`p-2 rounded-xl transition-all ${order.gzaReceived ? 'bg-emerald-100 text-emerald-600' : 'bg-slate-100 text-slate-300'}`}
+                                                                >
+                                                                    <Icon name="check-circle" size={20} />
+                                                                </button>
+                                                            </td>
+                                                            <td className="py-4 text-center">
+                                                                <div className={`inline-flex flex-col items-center px-4 py-1.5 rounded-2xl ${order.gzaReceived ? 'bg-emerald-50 text-emerald-600 border border-emerald-100' : 'bg-blue-50 text-blue-600 border border-blue-100'}`}>
+                                                                    <span className="text-[9px] font-black uppercase">{order.gzaReceived ? 'bis Lieferung' : 'bis GZA'}</span>
+                                                                    <span className="text-sm font-bold">{order.daysLeft} Tage</span>
+                                                                </div>
+                                                            </td>
+                                                            <td className="py-4 text-center text-slate-500 text-sm font-medium">
+                                                                {drawers.find(d => d.id === order.drawerId)?.name || '-'}
+                                                            </td>
+                                                            <td className="py-4 text-right">
+                                                                <div className="flex justify-end gap-2">
+                                                                    <button onClick={() => setEditingOrder(order)} className="p-2 hover:bg-blue-50 text-slate-300 hover:text-blue-600 rounded-lg"><Icon name="edit-3" size={16}/></button>
+                                                                    <button onClick={() => db.collection('artifacts').doc(appId).collection('public').doc('data').collection('orders').doc(order.id).update({ completed: true })} className="p-2 hover:bg-emerald-50 text-slate-300 hover:text-emerald-500 rounded-lg"><Icon name="archive" size={16}/></button>
+                                                                </div>
+                                                            </td>
+                                                        </tr>
+                                                    ))}
+                                                </tbody>
+                                            </table>
+                                            {dashboardOrders.length === 0 && (
+                                                <div className="py-20 text-center text-slate-300 font-bold">Keine aktiven Aufträge</div>
+                                            )}
+                                        </div>
+                                    </div>
+
+                                    <div className="col-span-4 space-y-6">
+                                        <div className="bg-white rounded-[2rem] border border-slate-100 shadow-sm p-6">
+                                            <h3 className="font-bold mb-6 px-2">Team Auslastung</h3>
+                                            <div className="space-y-6">
+                                                {drawers.map(d => {
+                                                    const dOrders = orders.filter(o => !o.completed && o.drawerId === d.id);
+                                                    const elements = dOrders.reduce((sum, o) => sum + (parseInt(o.elements) || 0), 0);
+                                                    const load = Math.min(100, Math.round((elements / 200) * 100));
+                                                    return (
+                                                        <div key={d.id}>
+                                                            <div className="flex justify-between text-xs font-bold mb-2">
+                                                                <span>{d.name} <span className="text-blue-500 ml-2">{elements} Elem.</span></span>
+                                                                <span className={load > 90 ? 'text-red-500' : 'text-slate-400'}>{load}%</span>
+                                                            </div>
+                                                            <div className="h-2 bg-slate-100 rounded-full overflow-hidden">
+                                                                <div className={`h-full transition-all ${load > 90 ? 'bg-red-500' : 'bg-blue-500'}`} style={{ width: `${load}%` }}></div>
+                                                            </div>
+                                                        </div>
+                                                    );
+                                                })}
+                                            </div>
+                                        </div>
+                                        
+                                        <div className="bg-white rounded-[2rem] border border-slate-100 shadow-sm p-6">
+                                            <h3 className="font-bold mb-4 px-2">Kalender</h3>
+                                            <div className="calendar-grid">
+                                                {['Mo','Di','Mi','Do','Fr','Sa','So'].map(day => <div key={day} className="text-[10px] text-center font-bold text-slate-300 py-2 uppercase">{day}</div>)}
+                                                {calendarDays.map((d, i) => (
+                                                    <div key={i} className={`aspect-square flex flex-col items-center justify-center text-[11px] font-bold rounded-lg ${d ? 'bg-slate-50 text-slate-600' : 'opacity-0'}`}>
+                                                        {d?.day}
+                                                        <div className="flex gap-0.5 mt-1">
+                                                            {d?.gza?.length > 0 && <div className="w-1 h-1 rounded-full bg-blue-400"></div>}
+                                                            {d?.delivery?.length > 0 && <div className="w-1 h-1 rounded-full bg-red-400"></div>}
+                                                        </div>
+                                                    </div>
+                                                ))}
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+                            )}
+
+                            {activeTab === 'archive' && (
+                                <div className="bg-white rounded-[2rem] border border-slate-100 shadow-sm p-8">
+                                    <div className="flex justify-between items-center mb-8">
+                                        <h3 className="font-bold text-lg">Archivierte Projekte</h3>
+                                        <div className="relative">
+                                            <input 
+                                                type="text" 
+                                                placeholder="Suchen..." 
+                                                className="bg-slate-50 border-none rounded-xl pl-10 pr-4 py-2 text-sm outline-none"
+                                                value={searchTerm}
+                                                onChange={(e) => setSearchTerm(e.target.value)}
+                                            />
+                                            <Icon name="search" size={16} className="absolute left-3 top-2.5 text-slate-300" />
+                                        </div>
+                                    </div>
+                                    <table className="w-full">
+                                        <thead className="text-[10px] font-black uppercase text-slate-400 border-b border-slate-50">
+                                            <tr>
+                                                <th className="pb-4 text-left">Projekt</th>
+                                                <th className="pb-4 text-center">Elemente</th>
+                                                <th className="pb-4 text-center">Zeichner</th>
+                                                <th className="pb-4 text-right">Aktionen</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody className="divide-y divide-slate-50">
+                                            {archivedOrders.map(order => (
+                                                <tr key={order.id} className="group">
+                                                    <td className="py-4">
+                                                        <div className="font-bold text-slate-500 text-sm">{order.project}</div>
+                                                        <div className="text-[10px] text-slate-300 uppercase font-black">Erledigt</div>
+                                                    </td>
+                                                    <td className="py-4 text-center font-bold text-slate-400">{order.elements}</td>
+                                                    <td className="py-4 text-center text-slate-400">{drawers.find(d => d.id === order.drawerId)?.name || '-'}</td>
+                                                    <td className="py-4 text-right">
+                                                        <div className="flex justify-end gap-2">
+                                                            <button onClick={() => db.collection('artifacts').doc(appId).collection('public').doc('data').collection('orders').doc(order.id).update({ completed: false })} className="p-2 hover:bg-blue-50 text-slate-300 hover:text-blue-500 rounded-lg"><Icon name="rotate-ccw" size={16}/></button>
+                                                            <button onClick={() => { if(confirm("Löschen?")) db.collection('artifacts').doc(appId).collection('public').doc('data').collection('orders').doc(order.id).delete()}} className="p-2 hover:bg-red-50 text-slate-300 hover:text-red-500 rounded-lg"><Icon name="trash-2" size={16}/></button>
+                                                        </div>
+                                                    </td>
+                                                </tr>
+                                            ))}
+                                        </tbody>
+                                    </table>
+                                    {archivedOrders.length === 0 && (
+                                        <div className="py-20 text-center text-slate-200 font-bold italic">Keine abgeschlossenen Projekte gefunden</div>
+                                    )}
+                                </div>
+                            )}
+
+                            {activeTab === 'drawers' && (
+                                <div className="bg-white rounded-3xl p-8 border border-slate-100 max-w-2xl">
+                                    <h3 className="font-bold text-lg mb-6">Zeichner Verwaltung</h3>
+                                    <div className="space-y-4">
+                                        {drawers.map(d => (
+                                            <div key={d.id} className="flex gap-4 p-4 bg-slate-50 rounded-2xl">
+                                                <input className="bg-transparent font-bold flex-1 outline-none" value={d.name} onChange={(e) => db.collection('artifacts').doc(appId).collection('public').doc('data').collection('drawers').doc(d.id).update({ name: e.target.value })} />
+                                                <button onClick={() => db.collection('artifacts').doc(appId).collection('public').doc('data').collection('drawers').doc(d.id).delete()} className="text-slate-300 hover:text-red-500"><Icon name="trash-2" size={18}/></button>
+                                            </div>
+                                        ))}
+                                        <button onClick={() => db.collection('artifacts').doc(appId).collection('public').doc('data').collection('drawers').add({ name: 'Neuer Zeichner' })} className="w-full py-4 border-2 border-dashed border-slate-200 rounded-2xl text-slate-400 font-bold text-sm hover:border-blue-400 hover:text-blue-400">+ Zeichner hinzufügen</button>
+                                    </div>
+                                </div>
+                            )}
+                        </div>
+                    </main>
+
+                    {/* MODAL NEUER AUFTRAG */}
+                    {isModalOpen && (
+                        <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-md flex items-center justify-center z-[100]">
+                            <div className="bg-white rounded-[2.5rem] w-full max-w-lg p-10 shadow-2xl">
+                                <h3 className="text-2xl font-bold mb-8">Neuer Auftrag</h3>
+                                <form onSubmit={async (e) => {
+                                    e.preventDefault();
+                                    const formData = new FormData(e.target);
+                                    const docsDate = formData.get('docReceived');
+                                    const calculatedGza = addBusinessDays(docsDate, 10);
+                                    await db.collection('artifacts').doc(appId).collection('public').doc('data').collection('orders').add({
+                                        project: formData.get('project'),
+                                        drawerId: formData.get('drawerId'),
+                                        elements: parseInt(formData.get('elements')) || 0,
+                                        docReceived: docsDate,
+                                        deliveryDate: formData.get('deliveryDate'),
+                                        gzaDeadline: calculatedGza,
+                                        gzaReceived: false,
+                                        completed: false
+                                    });
+                                    setIsModalOpen(false);
+                                }} className="space-y-5">
+                                    <input name="project" placeholder="Projektname" className="w-full bg-slate-50 rounded-2xl px-5 py-4 font-bold outline-none" required />
+                                    <div className="grid grid-cols-2 gap-4">
+                                        <select name="drawerId" className="w-full bg-slate-50 rounded-2xl px-5 py-4 font-bold outline-none">
+                                            {drawers.map(d => <option key={d.id} value={d.id}>{d.name}</option>)}
+                                        </select>
+                                        <input name="elements" type="number" placeholder="Elemente" className="w-full bg-slate-50 rounded-2xl px-5 py-4 font-bold outline-none" />
+                                    </div>
+                                    <div className="grid grid-cols-2 gap-4">
+                                        <div>
+                                            <label className="text-[10px] font-black uppercase text-slate-400 block mb-1">Erhalt Unterlagen</label>
+                                            <input name="docReceived" type="date" className="w-full bg-slate-50 rounded-2xl px-5 py-4 font-bold outline-none" required />
+                                        </div>
+                                        <div>
+                                            <label className="text-[10px] font-black uppercase text-slate-400 block mb-1">Liefertermin</label>
+                                            <input name="deliveryDate" type="date" className="w-full bg-slate-50 rounded-2xl px-5 py-4 font-bold outline-none" required />
+                                        </div>
+                                    </div>
+                                    <button type="submit" className="w-full bg-blue-600 text-white font-bold py-4 rounded-2xl shadow-xl shadow-blue-100 hover:bg-blue-700">Speichern</button>
+                                    <button type="button" onClick={() => setIsModalOpen(false)} className="w-full text-slate-400 font-bold py-2">Abbrechen</button>
+                                </form>
+                            </div>
+                        </div>
+                    )}
+
+                    {/* MODAL EDITIEREN */}
+                    {editingOrder && (
+                        <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-md flex items-center justify-center z-[101]">
+                            <div className="bg-white rounded-[2.5rem] w-full max-w-lg p-10 shadow-2xl">
+                                <h3 className="text-2xl font-bold mb-8">Auftrag bearbeiten</h3>
+                                <form onSubmit={handleUpdateOrder} className="space-y-5">
+                                    <input name="project" defaultValue={editingOrder.project} className="w-full bg-slate-50 rounded-2xl px-5 py-4 font-bold outline-none" required />
+                                    <div className="grid grid-cols-2 gap-4">
+                                        <input name="elements" type="number" defaultValue={editingOrder.elements} className="w-full bg-slate-50 rounded-2xl px-5 py-4 font-bold outline-none" />
+                                        <select name="drawerId" defaultValue={editingOrder.drawerId} className="w-full bg-slate-50 rounded-2xl px-5 py-4 font-bold outline-none">
+                                            {drawers.map(d => <option key={d.id} value={d.id}>{d.name}</option>)}
+                                        </select>
+                                    </div>
+                                    <div className="grid grid-cols-2 gap-4">
+                                        <div>
+                                            <label className="text-[10px] font-black uppercase text-slate-400 block mb-1">GZA Frist</label>
+                                            <input name="gzaDeadline" type="date" defaultValue={editingOrder.gzaDeadline} className="w-full bg-slate-50 rounded-2xl px-5 py-4 font-bold outline-none" />
+                                        </div>
+                                        <div>
+                                            <label className="text-[10px] font-black uppercase text-slate-400 block mb-1 text-red-500">Liefertermin</label>
+                                            <input name="deliveryDate" type="date" defaultValue={editingOrder.deliveryDate} className="w-full bg-slate-50 rounded-2xl px-5 py-4 font-bold outline-none" required />
+                                        </div>
+                                    </div>
+                                    <button type="submit" className="w-full bg-blue-600 text-white font-bold py-4 rounded-2xl shadow-xl shadow-blue-100">Änderungen speichern</button>
+                                    <button type="button" onClick={() => setEditingOrder(null)} className="w-full text-slate-400 font-bold py-2">Abbrechen</button>
+                                </form>
+                            </div>
+                        </div>
+                    )}
+                </div>
+            );
+        };
+
+        const NavItem = ({ icon, label, active, onClick }) => (
+            <button onClick={onClick} className={`w-full flex items-center gap-4 px-4 py-3.5 rounded-2xl transition-all ${active ? 'bg-blue-50/50 text-blue-600' : 'text-slate-400 hover:bg-slate-50 hover:text-slate-600'}`}>
+                <Icon name={icon} size={20} className={active ? "text-blue-600" : "text-slate-300"} />
+                <span className={`text-sm ${active ? 'font-bold' : 'font-semibold'}`}>{label}</span>
+            </button>
+        );
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
